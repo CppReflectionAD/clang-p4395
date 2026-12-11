@@ -886,6 +886,11 @@ static bool is_postfix(APValue &Result, ASTContext &C, MetaActions &Meta,
                        EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
                        QualType ResultTy, SourceRange Range,
                        ArrayRef<Expr *> Args, Decl *ContainingDecl);
+static bool is_arrow_access(APValue &Result, ASTContext &C, MetaActions &Meta,
+                            EvalFn Evaluator, DiagFn Diagnoser,
+                            bool AllowInjection, QualType ResultTy,
+                            SourceRange Range, ArrayRef<Expr *> Args,
+                            Decl *ContainingDecl);
 
 // Statement / function-body reflection metafunctions
 static bool body_of(APValue &Result, ASTContext &C, MetaActions &Meta,
@@ -1192,6 +1197,9 @@ static constexpr Metafunction Metafunctions[] = {
 
   // Whether body_of applies (P4395R0 section 3.1)
   { Metafunction::MFRK_bool, 1, 1, has_body },
+
+  // Class member access: `->` versus `.`
+  { Metafunction::MFRK_bool, 1, 1, is_arrow_access },
 };
 constexpr const unsigned NumMetafunctions = sizeof(Metafunctions) /
                                             sizeof(Metafunction);
@@ -7924,7 +7932,7 @@ bool expression_kind_of(APValue &Result, ASTContext &C, MetaActions &Meta,
 
   // expr_kind values: literal=0, decl_ref=1, binary_op=2, unary_op=3,
   // call=4, member_access=5, conditional=6, cast=7, construct=8,
-  // subscript=9, comma=10
+  // subscript=9, this=10. (Comma is a binary operator, not its own kind.)
   size_t Kind;
   switch (E->getStmtClass()) {
   case Stmt::IntegerLiteralClass:
@@ -7975,6 +7983,11 @@ bool expression_kind_of(APValue &Result, ASTContext &C, MetaActions &Meta,
     break;
   case Stmt::ArraySubscriptExprClass:
     Kind = 9; // subscript
+    break;
+  case Stmt::CXXThisExprClass:
+    // `this` is its own primary-expression ([expr.prim.this]), not an
+    // id-expression. Implicit and explicit `this` are the same kind.
+    Kind = 10; // this
     break;
   default:
     Kind = 0; // fallback to literal
@@ -8179,15 +8192,19 @@ bool expression_declaration_of(APValue &Result, ASTContext &C,
                                  DescriptionOf(RV));
 
   Expr *E = PeelTransparent(RV.getReflectedExpression());
-  auto *DRE = dyn_cast<DeclRefExpr>(E);
-  if (!DRE) {
-    Diagnoser(Range.getBegin(), diag::metafn_expected_reflection_of)
-        << "a declaration reference expression" << Range;
-    return true;
-  }
+  if (auto *DRE = dyn_cast<DeclRefExpr>(E))
+    return SetAndSucceed(Result,
+                         APValue(ReflectionKind::Declaration, DRE->getDecl()));
 
-  APValue DeclRV(ReflectionKind::Declaration, DRE->getDecl());
-  return SetAndSucceed(Result, DeclRV);
+  // A class member access ([expr.ref]) names the member it designates: a data
+  // member, static member, member function or enumerator.
+  if (auto *ME = dyn_cast<MemberExpr>(E))
+    return SetAndSucceed(
+        Result, APValue(ReflectionKind::Declaration, ME->getMemberDecl()));
+
+  Diagnoser(Range.getBegin(), diag::metafn_expected_reflection_of)
+      << "a declaration reference or class member access expression" << Range;
+  return true;
 }
 
 // Retrieve the conditional operator behind a reflected expression: either the
@@ -8866,6 +8883,29 @@ bool is_prefix(APValue &Result, ASTContext &C, MetaActions &Meta,
       return SetAndSucceed(Result, makeBool(C, CE->getNumArgs() == 1));
   }
   return SetAndSucceed(Result, makeBool(C, false));
+}
+
+// is_arrow_access(e) -- a class member access written (or, for an unqualified
+// member name, implicitly formed) with `->` rather than `.`. Reports the
+// front end's form: `[expr.ref]`p2 defines `E1->E2` as `(*(E1)).E2`, and
+// `[expr.prim.id.general]`p2 turns a bare member name into `(*this).x`, which
+// Clang models as an arrow access over `this`. So an implicit access is true
+// here. operands_of still gives `E1` as written; when this is true the object
+// expression is `*E1`. False for anything that is not a class member access.
+bool is_arrow_access(APValue &Result, ASTContext &C, MetaActions &Meta,
+                     EvalFn Evaluator, DiagFn Diagnoser, bool AllowInjection,
+                     QualType ResultTy, SourceRange Range,
+                     ArrayRef<Expr *> Args, Decl *ContainingDecl) {
+  APValue RV;
+  if (!Evaluator(RV, Args[0], true))
+    return true;
+
+  if (!RV.isReflectedExpression())
+    return SetAndSucceed(Result, makeBool(C, false));
+
+  Expr *E = PeelTransparent(RV.getReflectedExpression());
+  auto *ME = dyn_cast<MemberExpr>(E);
+  return SetAndSucceed(Result, makeBool(C, ME && ME->isArrow()));
 }
 
 bool is_postfix(APValue &Result, ASTContext &C, MetaActions &Meta,
