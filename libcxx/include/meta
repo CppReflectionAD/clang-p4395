@@ -651,6 +651,9 @@ enum : unsigned {
 
   // Whether body_of applies (P4395R0 section 3.1)
   __metafn_has_body,
+
+  // Class member access: `->` versus `.`
+  __metafn_is_arrow_access,
 };
 
 consteval auto __workaround_expand_compiler_builtins(info type) -> info;
@@ -2418,6 +2421,47 @@ consteval bool is_operator_expression(info r) {
   if (kind == 2 || kind == 3) return true;
   if (kind != 4) return false;
   return __metafunction(detail::__metafn_expression_operator_of, r) != 0;
+}
+
+// A subscript expression ([expr.sub]), built-in or overloaded. Built-in
+// subscripts expose {base, index}; overloaded forms expose the written
+// arguments. Unlike overloaded `a[i]`, a built-in one is not an
+// is_operator_expression, which is why this is not named "operator".
+consteval bool is_subscript_expression(info r) {
+  if (!is_expression(r)) return false;
+  auto kind = __metafunction(detail::__metafn_expression_kind_of, r);
+  return kind == 9 || (kind == 4 &&
+      __metafunction(detail::__metafn_expression_operator_of, r) ==
+          static_cast<unsigned>(operators::op_square_brackets));
+}
+
+// A class member access expression ([expr.ref]), including the implicit
+// `(*this).x` form of an unqualified member name ([expr.prim.id.general]).
+// `operands_of` gives the object expression `E1` as written (a single
+// operand); `declaration_of` names the member. For a member function call
+// `o.f(x)` the object is reached as `operands_of(callee_of(call))`, not
+// through the call's own operands, which are only the written arguments.
+// Not an is_operator_expression: `.` has no operator function.
+consteval bool is_class_member_access(info r) {
+  return is_expression(r) &&
+         __metafunction(detail::__metafn_expression_kind_of, r) == 5;
+}
+
+// True for `E1->E2`, and for an unqualified member name, which the front end
+// models as an arrow access over an implicit `this`. `operands_of` still gives
+// `E1` as written; when this is true the object expression is `*E1`
+// ([expr.ref]p2). False for `.` and for anything that is not a class member
+// access.
+consteval bool is_arrow_access(info r) {
+  return __metafunction(detail::__metafn_is_arrow_access, r);
+}
+
+// The `this` expression ([expr.prim.this]) -- a primary-expression of its own,
+// not an id-expression. True whether it was written or implied by an
+// unqualified member name.
+consteval bool is_this_expression(info r) {
+  return is_expression(r) &&
+         __metafunction(detail::__metafn_expression_kind_of, r) == 10;
 }
 
 consteval bool is_function_call(info r) {
